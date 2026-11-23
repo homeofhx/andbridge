@@ -108,7 +108,6 @@ final class MTPDeviceService: NSObject {
     func loadChildren(of parent: MTPFileNode,
                       on deviceID: String,
                       cancellation: FileTransferCancellation? = nil,
-                      progress: (([MTPFileNode]) -> Void)? = nil,
                       completion: @escaping (Result<[MTPFileNode], Error>) -> Void) {
         guard let camera = camerasByID[deviceID], camera.hasOpenSession else {
             completion(.failure(MTPServiceError.deviceUnavailable))
@@ -137,7 +136,6 @@ final class MTPDeviceService: NSObject {
                                         firstError: nil,
                                         on: camera,
                                         cancellation: cancellation,
-                                        progress: progress,
                                         completion: completion)
             }
         }

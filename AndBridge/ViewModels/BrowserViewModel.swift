@@ -90,13 +90,19 @@ final class BrowserViewModel: ObservableObject {
         return !source.containsDescendant(withID: destination.id)
     }
 
-    func loadChildren(of node: MTPFileNode) {
+    func loadChildren(of node: MTPFileNode, completion: @escaping (Bool) -> Void) {
         guard let deviceID = selectedDeviceID,
             node.isFolder,
             !node.childrenLoaded,
             !node.isLoadingChildren
-        else { return }
-        readChildren(of: node, on: deviceID, message: "Reading “\(node.name)”...")
+        else {
+            completion(node.childrenLoaded)
+            return
+        }
+        readChildren(of: node, on: deviceID, message: "Reading “\(node.name)”...") { [weak self] error in
+            let loadedNode = self?.roots.node(withID: node.id)
+            completion(error == nil && loadedNode?.childrenLoaded == true)
+        }
     }
 
     func move(_ selectedNodes: [MTPFileNode], into destination: MTPFileNode) {
@@ -405,43 +411,30 @@ final class BrowserViewModel: ObservableObject {
         if let message = message { state = .loading(message) }
         roots = Array(roots)
 
-        service.loadChildren(
-            of: node,
-            on: deviceID,
-            progress: { [weak self] children in
-                guard let self = self,
-                    self.selectedDeviceID == deviceID,
-                    self.childLoadTokens[node.id] == loadToken,
-                    let currentNode = self.roots.node(withID: node.id)
-                else { return }
-                currentNode.children = children
-                self.roots = Array(self.roots)
-            },
-            completion: { [weak self] result in
-                guard let self = self,
-                    self.selectedDeviceID == deviceID,
-                    self.childLoadTokens[node.id] == loadToken
-                else { return }
-                self.childLoadTokens.removeValue(forKey: node.id)
-                guard let currentNode = self.roots.node(withID: node.id) else {
-                    completion?(BrowserTransferError.deviceUnavailable)
-                    return
-                }
-                currentNode.isLoadingChildren = false
-                switch result {
-                case .success(let children):
-                    currentNode.children = children
-                    currentNode.childrenLoaded = true
-                    self.roots = Array(self.roots)
-                    self.state = .ready
-                    completion?(nil)
-                case .failure(let error):
-                    self.roots = Array(self.roots)
-                    self.state = .failed(error.localizedDescription)
-                    completion?(error)
-                }
+        service.loadChildren(of: node, on: deviceID) { [weak self] result in
+            guard let self = self,
+                self.selectedDeviceID == deviceID,
+                self.childLoadTokens[node.id] == loadToken
+            else { return }
+            self.childLoadTokens.removeValue(forKey: node.id)
+            guard let currentNode = self.roots.node(withID: node.id) else {
+                completion?(BrowserTransferError.deviceUnavailable)
+                return
             }
-        )
+            currentNode.isLoadingChildren = false
+            switch result {
+            case .success(let children):
+                currentNode.children = children
+                currentNode.childrenLoaded = true
+                self.roots = Array(self.roots)
+                self.state = .ready
+                completion?(nil)
+            case .failure(let error):
+                self.roots = Array(self.roots)
+                self.state = .failed(error.localizedDescription)
+                completion?(error)
+            }
+        }
     }
 
     private func performBatch(_ message: String,

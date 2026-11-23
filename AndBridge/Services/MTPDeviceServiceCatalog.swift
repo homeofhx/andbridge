@@ -146,7 +146,6 @@ extension MTPDeviceService {
                             firstError: Error?,
                             on camera: ICCameraDevice,
                             cancellation: FileTransferCancellation? = nil,
-                            progress: (([MTPFileNode]) -> Void)?,
                             completion: @escaping (Result<[MTPFileNode], Error>) -> Void) {
         guard cancellation?.isCancelled != true else {
             completion(.failure(FileTransferError.cancelled))
@@ -178,7 +177,6 @@ extension MTPDeviceService {
                 updatedError = updatedError ?? error
             case .success(let node):
                 updatedNodes.append(node)
-                progress?(updatedNodes.sorted(by: MTPFileNode.displayOrder))
             }
             self.requestObjectInfos(handles: handles,
                                     index: index + 1,
@@ -188,7 +186,6 @@ extension MTPDeviceService {
                                     firstError: updatedError,
                                     on: camera,
                                     cancellation: cancellation,
-                                    progress: progress,
                                     completion: completion)
         }
     }

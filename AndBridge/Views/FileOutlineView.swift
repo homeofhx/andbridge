@@ -3,7 +3,7 @@ import CoreServices
 import SwiftUI
 
 struct FileOutlineActions {
-    let loadChildren: (MTPFileNode) -> Void
+    let loadChildren: (MTPFileNode, @escaping (Bool) -> Void) -> Void
     let canMove: ([MTPFileNode], MTPFileNode) -> Bool
     let move: ([MTPFileNode], MTPFileNode) -> Void
     let createFolder: (String, MTPFileNode) -> Void
@@ -93,13 +93,12 @@ struct FileOutlineView: NSViewRepresentable {
         private var contextNode: MTPFileNode?
         private var contextNodes: [MTPFileNode] = []
         private var expandedNodeIDs = Set<String>()
-        private var isRefreshingExpandedItems = false
+        private var pendingExpansionNodeIDs = Set<String>()
         private var treeSnapshot: TreeSnapshot
 
         private struct NodeSnapshot: Equatable {
             let childIdentities: [ObjectIdentifier]
             let childrenLoaded: Bool
-            let isLoadingChildren: Bool
         }
 
         private struct TreeSnapshot {
@@ -112,8 +111,7 @@ struct FileOutlineView: NSViewRepresentable {
 
                 func record(_ node: MTPFileNode) {
                     snapshots[node.id] = NodeSnapshot(childIdentities: node.children.map { ObjectIdentifier($0) },
-                                                      childrenLoaded: node.childrenLoaded,
-                                                      isLoadingChildren: node.isLoadingChildren)
+                                                      childrenLoaded: node.childrenLoaded)
                     node.children.forEach(record)
                 }
 
@@ -175,22 +173,6 @@ struct FileOutlineView: NSViewRepresentable {
             if reloadsEntireTree {
                 outlineView.reloadData()
             } else {
-                let expandedChangedNodes = changedNodeIDs.compactMap { id -> MTPFileNode? in
-                    guard let previous = previousSnapshot.nodesByID[id],
-                        let updated = updatedSnapshot.nodesByID[id],
-                        previous.childIdentities.isEmpty,
-                        !updated.childIdentities.isEmpty,
-                        let node = roots.node(withID: id),
-                        expandedNodeIDs.contains(id) || outlineView.isItemExpanded(node)
-                    else { return nil }
-                    return node
-                }
-
-                // An item first expands before its asynchronous children arrive. AppKit otherwise keeps the zero-child
-                // expansion cached even after reloadItem, so force expanded changed items through a collapsed state before
-                // reloading and restoring them.
-                isRefreshingExpandedItems = true
-                for node in expandedChangedNodes { outlineView.collapseItem(node, collapseChildren: false) }
                 for id in changedNodeIDs {
                     guard let node = roots.node(withID: id),
                         let previous = previousSnapshot.nodesByID[id],
@@ -199,19 +181,9 @@ struct FileOutlineView: NSViewRepresentable {
                     let childrenChanged = previous.childIdentities != updated.childIdentities || previous.childrenLoaded != updated.childrenLoaded
                     outlineView.reloadItem(node, reloadChildren: childrenChanged)
                 }
-                for node in expandedChangedNodes { outlineView.expandItem(node) }
-                isRefreshingExpandedItems = false
             }
             restoreExpandedItems(in: roots, outlineView: outlineView)
-
-            let selectedRows = IndexSet(
-                selectedNodeIDs.compactMap { id in
-                    guard let node = roots.node(withID: id) else { return nil }
-                    let row = outlineView.row(forItem: node)
-                    return row >= 0 ? row : nil
-                }
-            )
-            outlineView.selectRowIndexes(selectedRows, byExtendingSelection: false)
+            restoreSelection(nodeIDs: selectedNodeIDs, in: outlineView)
         }
 
         private func structurallyChangedNodeIDs(in nodes: [MTPFileNode], previous: TreeSnapshot, updated: TreeSnapshot) -> [String] {
@@ -237,15 +209,32 @@ struct FileOutlineView: NSViewRepresentable {
             return node.isFolder && (!node.childrenLoaded || !node.children.isEmpty)
         }
 
+        func outlineView(_ outlineView: NSOutlineView, shouldExpandItem item: Any) -> Bool {
+            guard let node = item as? MTPFileNode else { return false }
+            guard node.childrenLoaded else {
+                // Expanding a zero-child item makes NSOutlineView cache an empty expansion. Keep it collapsed until the
+                // asynchronous MTP read completes, then its completion reloads and expands it exactly once.
+                expandedNodeIDs.remove(node.id)
+                pendingExpansionNodeIDs.insert(node.id)
+                if !node.isLoadingChildren {
+                    actions.loadChildren(node) { [weak self] succeeded in
+                        self?.finishPendingExpansion(nodeID: node.id, succeeded: succeeded)
+                    }
+                }
+                return false
+            }
+            return true
+        }
+
         func outlineViewItemWillExpand(_ notification: Notification) {
             guard let node = notification.userInfo?["NSObject"] as? MTPFileNode else { return }
+            pendingExpansionNodeIDs.remove(node.id)
             expandedNodeIDs.insert(node.id)
-            actions.loadChildren(node)
         }
 
         func outlineViewItemWillCollapse(_ notification: Notification) {
             guard let node = notification.userInfo?["NSObject"] as? MTPFileNode else { return }
-            guard !isRefreshingExpandedItems else { return }
+            pendingExpansionNodeIDs.remove(node.id)
             expandedNodeIDs.remove(node.id)
         }
 
@@ -441,10 +430,84 @@ struct FileOutlineView: NSViewRepresentable {
             }
         }
 
+        private func reloadOutlinePreservingState(_ outlineView: NSOutlineView) {
+            let selectedNodeIDs = selectedNodes(in: outlineView).map(\.id)
+            outlineView.reloadData()
+            restoreExpandedItems(in: roots, outlineView: outlineView)
+            restoreSelection(nodeIDs: selectedNodeIDs, in: outlineView)
+        }
+
+        private func restoreSelection(nodeIDs: [String], in outlineView: NSOutlineView) {
+            let selectedRows = IndexSet(nodeIDs.compactMap { id in
+                guard let node = roots.node(withID: id) else { return nil }
+                let row = outlineView.row(forItem: node)
+                return row >= 0 ? row : nil
+            })
+            outlineView.selectRowIndexes(selectedRows, byExtendingSelection: false)
+        }
+
         private func restoreExpandedItems(in nodes: [MTPFileNode], outlineView: NSOutlineView) {
             for node in nodes where expandedNodeIDs.contains(node.id) {
                 outlineView.expandItem(node)
                 restoreExpandedItems(in: node.children, outlineView: outlineView)
+            }
+        }
+
+        private func finishPendingExpansion(nodeID: String, succeeded: Bool) {
+            guard pendingExpansionNodeIDs.contains(nodeID) else { return }
+            guard succeeded,
+                let outlineView = outlineView,
+                let node = roots.node(withID: nodeID),
+                node.childrenLoaded
+            else {
+                return
+            }
+            guard !node.children.isEmpty else {
+                pendingExpansionNodeIDs.remove(nodeID)
+                return
+            }
+            schedulePendingExpansion(nodeID: nodeID, in: outlineView)
+        }
+
+        private func schedulePendingExpansion(nodeID: String, in outlineView: NSOutlineView) {
+            // The completion can arrive while SwiftUI still has an AppKit update pending. Wait until the published tree
+            // update and row reload have completed; otherwise NSOutlineView can ignore the expansion request.
+            DispatchQueue.main.async { [weak self, weak outlineView] in
+                guard let self = self, let outlineView = outlineView,
+                    self.pendingExpansionNodeIDs.contains(nodeID),
+                    let node = self.roots.node(withID: nodeID),
+                    node.childrenLoaded,
+                    !node.children.isEmpty
+                else {
+                    return
+                }
+                self.reloadOutlinePreservingState(outlineView)
+                outlineView.layoutSubtreeIfNeeded()
+                self.expandPendingNode(nodeID, in: outlineView, remainingAttempts: 2)
+            }
+        }
+
+        private func expandPendingNode(_ nodeID: String,
+                                       in outlineView: NSOutlineView,
+                                       remainingAttempts: Int) {
+            DispatchQueue.main.async { [weak self, weak outlineView] in
+                guard let self = self, let outlineView = outlineView,
+                    self.pendingExpansionNodeIDs.contains(nodeID),
+                    let node = self.roots.node(withID: nodeID),
+                    node.childrenLoaded
+                else {
+                    return
+                }
+
+                outlineView.expandItem(node)
+                if outlineView.isItemExpanded(node) {
+                    self.pendingExpansionNodeIDs.remove(nodeID)
+                    self.expandedNodeIDs.insert(nodeID)
+                } else if remainingAttempts > 1 {
+                    self.expandPendingNode(nodeID,
+                                           in: outlineView,
+                                           remainingAttempts: remainingAttempts - 1)
+                }
             }
         }
 
@@ -516,9 +579,8 @@ struct FileOutlineView: NSViewRepresentable {
 
         private func nameCell(for node: MTPFileNode, in outlineView: NSOutlineView) -> NSTableCellView {
             let identifier = NSUserInterfaceItemIdentifier("NameCell")
-            let displayName = node.isLoadingChildren ? "\(node.name) - Reading..." : node.name
             if let cell = outlineView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView {
-                cell.textField?.stringValue = displayName
+                cell.textField?.stringValue = node.name
                 cell.imageView?.image = SystemIcons.fileIcon(for: node)
                 return cell
             }
@@ -528,7 +590,7 @@ struct FileOutlineView: NSViewRepresentable {
             let imageView = NSImageView()
             imageView.imageScaling = .scaleProportionallyDown
             imageView.translatesAutoresizingMaskIntoConstraints = false
-            let textField = NSTextField(labelWithString: displayName)
+            let textField = NSTextField(labelWithString: node.name)
             textField.lineBreakMode = .byTruncatingMiddle
             textField.translatesAutoresizingMaskIntoConstraints = false
             cell.imageView = imageView
