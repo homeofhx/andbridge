@@ -9,7 +9,7 @@ extension MTPDeviceService: ICDeviceBrowserDelegate {
                 self.isAndroidMTPCandidate(camera)
             else { return }
             camera.delegate = self
-            self.camerasByID[self.deviceID(for: camera)] = camera
+            self.camerasByID[imageCaptureDeviceID(for: camera)] = camera
             if !moreComing { self.publishDevices() }
         }
     }
@@ -31,9 +31,9 @@ extension MTPDeviceService: ICCameraDeviceDelegate {
     func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
         performOnMain { [weak self] in
             guard let self = self else { return }
-            let id = self.deviceID(for: device)
+            let id = imageCaptureDeviceID(for: device)
             if let camera = device as? ICCameraDevice {
-                self.mtpDeviceSessionDidOpen(camera, error: error)
+                self.imageCaptureTransport.mtpDeviceSessionDidOpen(camera, error: error)
             }
             if let error = error {
                 self.onError?(id, error.localizedDescription)
@@ -57,10 +57,10 @@ extension MTPDeviceService: ICCameraDeviceDelegate {
         performOnMain { [weak self] in
             guard let self = self else { return }
             if let camera = device as? ICCameraDevice {
-                self.mtpDeviceSessionDidClose(camera)
+                self.imageCaptureTransport.mtpDeviceSessionDidClose(camera)
             }
             if let error = error {
-                self.onError?(self.deviceID(for: device), error.localizedDescription)
+                self.onError?(imageCaptureDeviceID(for: device), error.localizedDescription)
             }
         }
     }
@@ -116,16 +116,16 @@ extension MTPDeviceService: ICCameraDeviceDelegate {
     func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
         performOnMain { [weak self] in
             guard let self = self else { return }
-            self.onError?(self.deviceID(for: device), "Unlock the Android device and allow USB file access.")
+            self.onError?(imageCaptureDeviceID(for: device), "Unlock the Android device and allow USB file access.")
         }
     }
 }
 
 extension MTPDeviceService {
     fileprivate func forgetDevice(_ device: ICDevice, reportDisconnection: Bool) {
-        let id = deviceID(for: device)
+        let id = imageCaptureDeviceID(for: device)
         if let camera = device as? ICCameraDevice {
-            mtpDeviceWasRemoved(camera)
+            imageCaptureTransport.mtpDeviceWasRemoved(camera)
         }
         camerasByID.removeValue(forKey: id)
         rootsByDeviceID.removeValue(forKey: id)
@@ -139,7 +139,7 @@ extension MTPDeviceService {
     fileprivate func refreshFallbackContents(for camera: ICCameraDevice) {
         performOnMain { [weak self] in
             guard let self = self,
-                !self.rawMTPDeviceIDs.contains(self.deviceID(for: camera))
+                !self.rawMTPDeviceIDs.contains(imageCaptureDeviceID(for: camera))
             else { return }
             self.publishCameraContents(for: camera)
         }

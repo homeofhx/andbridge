@@ -4,7 +4,7 @@ import ImageCaptureCore
 // Raw MTP catalog
 extension MTPDeviceService {
     func beginMTPFileEnumeration(on camera: ICCameraDevice) {
-        let id = deviceID(for: camera)
+        let id = imageCaptureDeviceID(for: camera)
         guard selectedDeviceID == id,
             mtpEnumerationTokens[id] == nil
         else { return }
@@ -19,9 +19,9 @@ extension MTPDeviceService {
         rawMTPDeviceIDs.insert(id)
         onLoadingChanged?(id, "Reading Android device's storage...")
 
-        sendCommand(operationCode: MTPOperation.getStorageIDs,
-                    parameters: [],
-                    on: camera) { [weak self] result in
+        imageCaptureTransport.sendCommand(operationCode: MTPOperation.getStorageIDs,
+                                          parameters: [],
+                                          on: camera) { [weak self] result in
             guard let self = self,
                 self.mtpEnumerationTokens[id] == token
             else { return }
@@ -59,10 +59,10 @@ extension MTPDeviceService {
                               cancellation: FileTransferCancellation? = nil,
                               completion: @escaping (Result<[UInt32], Error>) -> Void) {
         // Object format 0 is the MTP wildcard. It includes hidden entries
-        sendCommand(operationCode: MTPOperation.getObjectHandles,
-                    parameters: [storageID, 0, parentHandle],
-                    on: camera,
-                    cancellation: cancellation) { result in
+        imageCaptureTransport.sendCommand(operationCode: MTPOperation.getObjectHandles,
+                                          parameters: [storageID, 0, parentHandle],
+                                          on: camera,
+                                          cancellation: cancellation) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
@@ -74,18 +74,6 @@ extension MTPDeviceService {
                     completion(.failure(error))
                 }
             }
-        }
-    }
-
-    func requestObjectSize(handle: UInt32,
-                           on camera: ICCameraDevice,
-                           cancellation: FileTransferCancellation? = nil,
-                           completion: @escaping (Result<UInt64, Error>) -> Void) {
-        sendCommand(operationCode: MTPOperation.getObjectPropValue,
-                    parameters: [handle, MTPObjectProperty.objectSize],
-                    on: camera,
-                    cancellation: cancellation) { result in
-            completion(result.flatMap { data in Result { try MTPCodec.objectSize(from: data) } })
         }
     }
 
@@ -104,7 +92,7 @@ extension MTPDeviceService {
         }
 
         let storageID = storageIDs[index]
-        sendCommand(operationCode: MTPOperation.getStorageInfo, parameters: [storageID], on: camera) { [weak self] result in
+        imageCaptureTransport.sendCommand(operationCode: MTPOperation.getStorageInfo, parameters: [storageID], on: camera) { [weak self] result in
             guard let self = self,
                 self.mtpEnumerationTokens[deviceID] == token
             else { return }
@@ -204,10 +192,10 @@ extension MTPDeviceService {
                                    on camera: ICCameraDevice,
                                    cancellation: FileTransferCancellation?,
                                    completion: @escaping (Result<MTPFileNode, Error>) -> Void) {
-        sendCommand(operationCode: MTPOperation.getObjectInfo,
-                    parameters: [handle],
-                    on: camera,
-                    cancellation: cancellation) { [weak self] result in
+        imageCaptureTransport.sendCommand(operationCode: MTPOperation.getObjectInfo,
+                                          parameters: [handle],
+                                          on: camera,
+                                          cancellation: cancellation) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .failure(let error):
@@ -237,10 +225,10 @@ extension MTPDeviceService {
                                 cancellation: FileTransferCancellation?,
                                 completion: @escaping (Result<MTPFileNode, Error>) -> Void) {
         let finish: (Int64?) -> Void = { [weak self] exactSize in
-            guard let self = self else { return }
+            guard self != nil else { return }
             let storageID = info.storageID == 0 ? fallbackStorageID : info.storageID
             let name = info.filename.isEmpty ? String(format: "Object %08X", handle) : info.filename
-            completion(.success(MTPFileNode(id: "\(self.deviceID(for: camera)):\(handle)",
+            completion(.success(MTPFileNode(id: "\(imageCaptureDeviceID(for: camera)):\(handle)",
                                             handle: handle,
                                             storageID: storageID,
                                             name: name,
@@ -256,7 +244,7 @@ extension MTPDeviceService {
             finish(info.isFolder ? nil : Int64(info.compressedSize))
             return
         }
-        requestObjectSize(handle: handle, on: camera, cancellation: cancellation) { sizeResult in
+        imageCaptureTransport.requestObjectSize(handle: handle, on: camera, cancellation: cancellation) { sizeResult in
             switch sizeResult {
             case .success(let size) where size <= UInt64(Int64.max):
                 finish(Int64(size))

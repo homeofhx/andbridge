@@ -1,8 +1,42 @@
 import Foundation
 import ImageCaptureCore
 
-// Serialized MTP transport
-extension MTPDeviceService {
+private struct PendingMTPCommand {
+    let id = UUID()
+    let operationCode: UInt16
+    let command: Data
+    let outData: Data?
+    let camera: ICCameraDevice
+    let cancellation: FileTransferCancellation?
+    let completion: (Result<MTPCommandResult, Error>) -> Void
+}
+
+private struct ActiveMTPCommand {
+    let request: PendingMTPCommand
+    var cancellationHandlerID: UUID?
+    var timeout: DispatchWorkItem?
+    var completionDelivered = false
+
+    mutating func clearHandlers() {
+        timeout?.cancel()
+        timeout = nil
+        request.cancellation?.removeCancellationHandler(cancellationHandlerID)
+        cancellationHandlerID = nil
+    }
+}
+
+final class ImageCaptureMTPTransport {
+
+    private let shouldReopenSession: (ICCameraDevice) -> Bool
+    private var nextTransactionID: UInt32 = 1
+    private var pendingMTPCommands: [PendingMTPCommand] = []
+    private var activeMTPCommand: ActiveMTPCommand?
+    private var recoveringMTPDeviceIDs = Set<String>()
+
+    init(shouldReopenSession: @escaping (ICCameraDevice) -> Bool) {
+        self.shouldReopenSession = shouldReopenSession
+    }
+
     func sendCommand(operationCode: UInt16,
                      parameters: [UInt32],
                      on camera: ICCameraDevice,
@@ -18,7 +52,7 @@ extension MTPDeviceService {
             if case .failure(let error) = result,
                 retriesRemaining > 0,
                 cancellation?.isCancelled != true,
-                self.isDeviceBusyError(error) {
+                Self.isDeviceBusyError(error) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     self.sendCommand(operationCode: operationCode,
                                      parameters: parameters,
@@ -69,28 +103,28 @@ extension MTPDeviceService {
     }
 
     private func startNextMTPCommandIfNeeded() {
-        guard !isMTPCommandInFlight, recoveringMTPDeviceIDs.isEmpty else { return }
-        while let first = pendingMTPCommands.first, first.cancellation?.isCancelled == true {
-            pendingMTPCommands.removeFirst().completion(.failure(FileTransferError.cancelled))
+        while activeMTPCommand == nil, recoveringMTPDeviceIDs.isEmpty, !pendingMTPCommands.isEmpty {
+            let request = pendingMTPCommands.removeFirst()
+            if request.cancellation?.isCancelled == true {
+                request.completion(.failure(FileTransferError.cancelled))
+            } else if !request.camera.hasOpenSession {
+                request.completion(.failure(MTPServiceError.deviceUnavailable))
+            } else {
+                startMTPCommand(request)
+            }
         }
-        guard !pendingMTPCommands.isEmpty else { return }
-        let request = pendingMTPCommands.removeFirst()
-        guard request.camera.hasOpenSession else {
-            request.completion(.failure(MTPServiceError.deviceUnavailable))
-            startNextMTPCommandIfNeeded()
-            return
-        }
+    }
 
-        isMTPCommandInFlight = true
-        activeMTPCommand = request
-        activeMTPCommandCompletionDelivered = false
-        activeMTPCommandCancellationHandlerID = request.cancellation?.registerCancellationHandler { [weak self] in
-            DispatchQueue.main.async { self?.cancelActiveMTPCommand(withID: request.id) }
+    private func startMTPCommand(_ request: PendingMTPCommand) {
+        let cancellationHandlerID = request.cancellation?.registerCancellationHandler { [weak self] in
+            DispatchQueue.main.async {
+                self?.interruptActiveMTPCommand(withID: request.id, error: FileTransferError.cancelled)
+            }
         }
         let timeout = DispatchWorkItem { [weak self] in
-            self?.timeOutActiveMTPCommand(withID: request.id)
+            self?.interruptActiveMTPCommand(withID: request.id, error: MTPServiceError.commandTimedOut)
         }
-        activeMTPCommandTimeout = timeout
+        activeMTPCommand = ActiveMTPCommand(request: request, cancellationHandlerID: cancellationHandlerID, timeout: timeout)
         DispatchQueue.main.asyncAfter(deadline: .now() + commandTimeout(for: request), execute: timeout)
 
         request.camera.requestSendPTPCommand(request.command, outData: request.outData) { [weak self] firstData, secondData, error in
@@ -105,30 +139,21 @@ extension MTPDeviceService {
         return min(300, 60 + outgoingMiB * 2)
     }
 
-    private func cancelActiveMTPCommand(withID id: UUID) {
-        guard let request = activeMTPCommand,
-            request.id == id,
-            !activeMTPCommandCompletionDelivered
+    private func interruptActiveMTPCommand(withID id: UUID, error: Error) {
+        guard let active = activeMTPCommand,
+            active.request.id == id,
+            !active.completionDelivered
         else { return }
-        deliverActiveMTPCommandCompletion(.failure(FileTransferError.cancelled))
-        recoverMTPTransport(after: request)
-    }
-
-    private func timeOutActiveMTPCommand(withID id: UUID) {
-        guard let request = activeMTPCommand,
-            request.id == id,
-            !activeMTPCommandCompletionDelivered
-        else { return }
-        deliverActiveMTPCommandCompletion(.failure(MTPServiceError.commandTimedOut))
-        recoverMTPTransport(after: request)
+        deliverActiveMTPCommandCompletion(.failure(error))
+        recoverMTPTransport(after: active.request)
     }
 
     private func finishActiveMTPCommand(_ request: PendingMTPCommand,
                                         firstData: Data,
                                         secondData: Data,
                                         error: Error?) {
-        guard activeMTPCommand?.id == request.id else { return }
-        if !activeMTPCommandCompletionDelivered {
+        guard let active = activeMTPCommand, active.request.id == request.id else { return }
+        if !active.completionDelivered {
             deliverActiveMTPCommandCompletion(
                 commandResult(for: request,
                               firstData: firstData,
@@ -141,27 +166,20 @@ extension MTPDeviceService {
     }
 
     private func deliverActiveMTPCommandCompletion(_ result: Result<MTPCommandResult, Error>) {
-        guard let request = activeMTPCommand, !activeMTPCommandCompletionDelivered else { return }
-        activeMTPCommandCompletionDelivered = true
-        activeMTPCommandTimeout?.cancel()
-        activeMTPCommandTimeout = nil
-        request.cancellation?.removeCancellationHandler(activeMTPCommandCancellationHandlerID)
-        activeMTPCommandCancellationHandlerID = nil
-        request.completion(result)
+        guard var active = activeMTPCommand, !active.completionDelivered else { return }
+        active.completionDelivered = true
+        active.clearHandlers()
+        activeMTPCommand = active
+        active.request.completion(result)
     }
 
     private func clearActiveMTPCommand() {
-        activeMTPCommandTimeout?.cancel()
-        activeMTPCommandTimeout = nil
-        activeMTPCommand?.cancellation?.removeCancellationHandler(activeMTPCommandCancellationHandlerID)
-        activeMTPCommandCancellationHandlerID = nil
+        activeMTPCommand?.clearHandlers()
         activeMTPCommand = nil
-        activeMTPCommandCompletionDelivered = false
-        isMTPCommandInFlight = false
     }
 
     private func recoverMTPTransport(after request: PendingMTPCommand) {
-        let deviceID = deviceID(for: request.camera)
+        let deviceID = imageCaptureDeviceID(for: request.camera)
         guard recoveringMTPDeviceIDs.insert(deviceID).inserted else { return }
         if request.camera.hasOpenSession {
             request.camera.requestCloseSession()
@@ -171,19 +189,14 @@ extension MTPDeviceService {
     }
 
     func mtpDeviceSessionDidClose(_ camera: ICCameraDevice) {
-        let id = deviceID(for: camera)
-        if activeMTPCommand?.camera === camera {
-            if !activeMTPCommandCompletionDelivered {
-                deliverActiveMTPCommandCompletion(.failure(MTPServiceError.deviceUnavailable))
-            }
-            clearActiveMTPCommand()
-        }
+        let id = imageCaptureDeviceID(for: camera)
+        finishCommandForClosedCamera(camera)
 
         guard recoveringMTPDeviceIDs.contains(id) else {
             startNextMTPCommandIfNeeded()
             return
         }
-        guard selectedDeviceID == id, camerasByID[id] === camera else {
+        guard shouldReopenSession(camera) else {
             recoveringMTPDeviceIDs.remove(id)
             startNextMTPCommandIfNeeded()
             return
@@ -192,34 +205,49 @@ extension MTPDeviceService {
     }
 
     func mtpDeviceSessionDidOpen(_ camera: ICCameraDevice, error: Error?) {
-        let id = deviceID(for: camera)
+        let id = imageCaptureDeviceID(for: camera)
         guard recoveringMTPDeviceIDs.remove(id) != nil else { return }
-        if error != nil {
-            pendingMTPCommands.removeAll { request in
-                guard request.camera === camera else { return false }
-                request.completion(.failure(MTPServiceError.deviceUnavailable))
-                return true
-            }
-        }
+        if error != nil { failPendingCommands(for: camera) }
         startNextMTPCommandIfNeeded()
     }
 
     func mtpDeviceWasRemoved(_ camera: ICCameraDevice) {
-        let id = deviceID(for: camera)
+        let id = imageCaptureDeviceID(for: camera)
         recoveringMTPDeviceIDs.remove(id)
-        if activeMTPCommand?.camera === camera {
-            if !activeMTPCommandCompletionDelivered {
-                deliverActiveMTPCommandCompletion(.failure(MTPServiceError.deviceUnavailable))
-            }
-            clearActiveMTPCommand()
-        }
+        finishCommandForClosedCamera(camera)
+        failPendingCommands(for: camera)
+        startNextMTPCommandIfNeeded()
+    }
 
+    private func finishCommandForClosedCamera(_ camera: ICCameraDevice) {
+        guard activeMTPCommand?.request.camera === camera else { return }
+        deliverActiveMTPCommandCompletion(.failure(MTPServiceError.deviceUnavailable))
+        clearActiveMTPCommand()
+    }
+
+    private func failPendingCommands(for camera: ICCameraDevice) {
         let removedRequests = pendingMTPCommands.filter { $0.camera === camera }
         pendingMTPCommands.removeAll { $0.camera === camera }
         for request in removedRequests {
             request.completion(.failure(MTPServiceError.deviceUnavailable))
         }
-        startNextMTPCommandIfNeeded()
+    }
+
+    func requestObjectSize(handle: UInt32,
+                           on camera: ICCameraDevice,
+                           cancellation: FileTransferCancellation? = nil,
+                           completion: @escaping (Result<UInt64, Error>) -> Void) {
+        sendCommand(operationCode: MTPOperation.getObjectPropValue,
+                    parameters: [handle, MTPObjectProperty.objectSize],
+                    on: camera,
+                    cancellation: cancellation) { result in
+            completion(result.flatMap { data in Result { try MTPCodec.objectSize(from: data) } })
+        }
+    }
+
+    static func isDeviceBusyError(_ error: Error) -> Bool {
+        guard case MTPServiceError.response(_, let code) = error else { return false }
+        return code == 0x2019
     }
 
     private func commandResult(for request: PendingMTPCommand,
@@ -251,4 +279,11 @@ extension MTPDeviceService {
             return .failure(MTPServiceError.invalidDeviceResponse)
         }
     }
+
 }
+
+func imageCaptureDeviceID(for device: ICDevice) -> String {
+    if let uuid = device.uuidString, !uuid.isEmpty { return uuid }
+    return "usb-\(device.usbVendorID)-\(device.usbProductID)-\(device.usbLocationID)"
+}
+

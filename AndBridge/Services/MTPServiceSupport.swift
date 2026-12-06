@@ -1,19 +1,8 @@
 import Foundation
-import ImageCaptureCore
 
 struct MTPCommandResult {
     let data: Data
     let parameters: [UInt32]
-}
-
-struct PendingMTPCommand {
-    let id = UUID()
-    let operationCode: UInt16
-    let command: Data
-    let outData: Data?
-    let camera: ICCameraDevice
-    let cancellation: FileTransferCancellation?
-    let completion: (Result<MTPCommandResult, Error>) -> Void
 }
 
 struct PendingExport {

@@ -24,7 +24,7 @@ Download the latest release from the [Releases page](https://github.com/homeofhx
 
    - Remember to give AndBridge file access permission if prompted.
 
-   - If the Android device isn't listed, click Refresh in the sidebar.
+   - If the Android device isn't listed, click the Refresh button in the sidebar.
 
 Now you can browse and manage files in the selected Android device.
 
@@ -32,6 +32,10 @@ Now you can browse and manage files in the selected Android device.
 
 **macOS Compatibility:** 10.15 (Catalina) or later
 
-**Frameworks Used:** SwiftUI, AppKit, ImageCaptureCore
+**Frameworks & Libraries Used:** SwiftUI and AppKit for the macOS interface; ImageCaptureCore for device discovery and file access through macOS Image Capture; IOKit for USB discovery, with libmtp and libusb for direct MTP file transfer.
 
-**License:** [GNU General Public License v3.0](LICENSE)
+## License
+
+AndBridge is licensed under GNU General Public License v3.0. [Project license](LICENSE)
+
+libmtp 1.1.23 and libusb 1.0.30 are licensed under GNU Lesser General Public License v2.1. See [USB-MTP-LICENSE](USB-MTP-LICENSE), [libmtp source](https://github.com/libmtp/libmtp), and [libusb source](https://github.com/libusb/libusb/releases/tag/v1.0.30).
