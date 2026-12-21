@@ -49,6 +49,7 @@ struct ContentView: View {
                         message: "Check that USB settings on the Android device is set to File Transfer (MTP)")
         default:
             FileOutlineView(roots: model.roots,
+                            fileTreeRevision: model.fileTreeRevision,
                             actions: FileOutlineActions(loadChildren: model.loadChildren,
                                                         canMove: model.canMove,
                                                         move: model.move,

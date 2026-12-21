@@ -17,6 +17,8 @@ struct FileOutlineActions {
 
 struct FileOutlineView: NSViewRepresentable {
     let roots: [MTPFileNode]
+    // Folder reads can change descendants while SwiftUI still sees the same root objects
+    let fileTreeRevision: Int
     let actions: FileOutlineActions
 
     func makeCoordinator() -> Coordinator {

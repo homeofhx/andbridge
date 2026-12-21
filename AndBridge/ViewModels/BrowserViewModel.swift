@@ -6,6 +6,7 @@ final class BrowserViewModel: ObservableObject {
     @Published private(set) var devices: [MTPDevice] = []
     @Published private(set) var selectedDeviceID: String?
     @Published private(set) var roots: [MTPFileNode] = []
+    @Published private(set) var fileTreeRevision = 0
     @Published private(set) var state: BrowserState = .noDevice
     @Published private(set) var isRefreshing = false
     @Published private(set) var isRefreshingFiles = false
@@ -218,7 +219,7 @@ final class BrowserViewModel: ObservableObject {
             },
             itemSucceeded: { [weak self] node in
                 guard let self = self else { return }
-                self.roots.removeNode(withID: node.id)
+                if self.roots.removeNode(withID: node.id) { self.fileTreeRevision &+= 1 }
                 self.copiedNodes.removeAll { copiedNode in
                     copiedNode.id == node.id || node.containsDescendant(withID: copiedNode.id)
                 }
@@ -361,7 +362,7 @@ final class BrowserViewModel: ObservableObject {
         source.updateStorageIDRecursively(to: destination.storageID)
         destination.children.append(source)
         destination.children.sort(by: MTPFileNode.displayOrder)
-        roots = Array(roots)
+        fileTreeRevision &+= 1
     }
 
     private func parentFolders(of nodes: [MTPFileNode]) -> [MTPFileNode] {
@@ -426,7 +427,7 @@ final class BrowserViewModel: ObservableObject {
             case .success(let children):
                 currentNode.children = children
                 currentNode.childrenLoaded = true
-                self.roots = Array(self.roots)
+                self.fileTreeRevision &+= 1
                 self.state = .ready
                 completion?(nil)
             case .failure(let error):
